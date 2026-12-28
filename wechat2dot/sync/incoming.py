@@ -27,16 +27,46 @@ def with_quote_hint(text, hint):
 
 
 class Incoming:
-    def __init__(self, store, client, binding, window):
+    def __init__(
+        self, store, client, binding, window, *, batch_window_seconds=1.2,
+        batch_max_wait_seconds=4.0, batch_max_items=8,
+    ):
         self.s, self.client, self.b, self.window = store, client, binding, window
+        self.batch_window_seconds = batch_window_seconds
+        self.batch_max_wait_seconds = batch_max_wait_seconds
+        self.batch_max_items = batch_max_items
 
-    def finish(self, mid, state, notice=None):
-        with self.s._transaction():
-            self.s.db.execute("UPDATE native_in SET state=? WHERE mid=?", (state, mid))
+    def finish(self, mid, state, notice=None, *, retry=0, reserve=False, dot_mid=None):
+        """One transaction for a single request's batch record, members, and notice."""
+        s = self.s
+        with s._transaction():
+            batch = s.db.execute(
+                """SELECT b.* FROM native_in_batches b JOIN native_in_batch_members x
+                   ON x.batch_id=b.id WHERE x.mid=?""", (mid,),
+            ).fetchone()
+            members = [mid] if not batch else [r[0] for r in s.db.execute(
+                "SELECT mid FROM native_in_batch_members WHERE batch_id=? ORDER BY ordinal",
+                (batch["id"],),
+            )]
+            if batch:
+                s.db.execute(
+                    "UPDATE native_in_batches SET state=?,retry=?,attempts=attempts+? WHERE id=?",
+                    ("ready" if state == "queued" else state, retry, int(reserve), batch["id"]),
+                )
+            for member in members:
+                s.db.execute(
+                    "UPDATE native_in SET state=?,retry=?,attempts=attempts+? WHERE mid=?",
+                    (state, retry, int(reserve), member),
+                )
+                if state in ("uncertain", "failed"):
+                    s.event("dot_" + state, member)
             if notice:
-                self.s.notice("in:" + mid, notice)
-            if state in ("uncertain", "failed"):
-                self.s.event("dot_" + state, mid)
+                s.notice("in:" + members[0], notice)
+            if state == "accepted":
+                request = batch["request_id"] if batch else s.db.execute(
+                    "SELECT request_id FROM native_in WHERE mid=?", (mid,),
+                ).fetchone()[0]
+                s.remember_incoming_reference(request, dot_mid)
 
     async def command(self, mid, text):
         # Replying to a WeChat message is conversation content, including slash commands.
@@ -185,9 +215,8 @@ class Incoming:
             ).fetchone()[0]
             if state == "verify":
                 self.finish(
-                    mid,
-                    "uncertain",
-                    "有一条微信来信在 DOT 的发送结果待核对。请到主对话查看。",
+                    mid, "uncertain",
+                    "有一批微信来信在 DOT 的发送结果待核对。请到主对话查看。",
                 )
             return True
         if await self.command(mid, row["text"]):
@@ -197,46 +226,77 @@ class Incoming:
             # The original POST may have been accepted before its message ID was known.
             await read_room(full=False)
             quote = s.quote_context(mid)
-        text = s.incoming_text(mid, row["text"])
-        file_ids = []
-        try:
-            attachments = s.attachment_metadata(mid)
-            files = [item for item in attachments if item["kind"] != "voice"]
-            if attachments and not files and text in ("", "[微信附件]"):
-                self.finish(mid, "failed", "这条语音没有微信转写，请发文字或重新录音。")
-                return True
-            if any(item["status"] in ("pending", "downloading") for item in files):
+        batch = None
+        batch_rows = [row]
+        already_batched = s.db.execute(
+            "SELECT 1 FROM native_in_batch_members WHERE mid=?", (mid,)
+        ).fetchone() is not None
+        if already_batched or (
+            not s.has_quote(mid) and self.batch_window_seconds > 0 and row["attempts"] == 0
+        ):
+            batch, batch_rows = s.prepare_incoming_batch(
+                mid, window=self.batch_window_seconds,
+                max_wait=self.batch_max_wait_seconds, max_items=self.batch_max_items,
+            )
+            if not batch:
                 return False
-            for item in files:
-                if item["status"] != "ready":
-                    raise BridgeError(item["error"] or "attachment_unavailable")
-            for item in files:
-                attachment = s.read_attachment(item["attachment_id"])
-                mime = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
-                file_ids.append(
-                    await self.client.upload_file(
-                        b.room_id, item["name"], mime, attachment["data"], b.account_id
+            if batch["state"] == "collecting":
+                return False
+        request_id = batch["request_id"] if batch else row["request_id"]
+        texts = [s.incoming_text(item["mid"], item["text"]) for item in batch_rows]
+        text = "\n\n".join(value for value in texts if value)
+        frozen_payload = s.db.execute(
+            "SELECT text,file_ids FROM native_in_batch_payloads WHERE batch_id=?",
+            (batch["id"],),
+        ).fetchone() if batch else None
+        if frozen_payload:
+            fallback_text = frozen_payload["text"]
+            file_ids = json.loads(frozen_payload["file_ids"])
+        else:
+            file_ids = []
+            try:
+                files = []
+                for item in batch_rows:
+                    attachments = s.attachment_metadata(item["mid"])
+                    media = [attachment for attachment in attachments if attachment["kind"] != "voice"]
+                    if attachments and not media and item["text"] in ("", "[微信附件]"):
+                        self.finish(mid, "failed", "这条语音没有微信转写，请发文字或重新录音。同批次未提交。")
+                        return True
+                    if any(attachment["status"] in ("pending", "downloading") for attachment in media):
+                        return False
+                    files.extend(media)
+                for item in files:
+                    if item["status"] != "ready":
+                        raise BridgeError(item["error"] or "attachment_unavailable")
+                for item in files:
+                    attachment = s.read_attachment(item["attachment_id"])
+                    mime = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
+                    file_ids.append(
+                        await self.client.upload_file(
+                            b.room_id, item["name"], mime, attachment["data"], b.account_id
+                        )
                     )
+            except (FileTooLarge, FileUnavailable, BridgeError) as error:
+                too_large = isinstance(error, FileTooLarge) or (
+                    isinstance(error, BridgeError) and error.code == "media_too_large"
                 )
-        except (FileTooLarge, FileUnavailable, BridgeError) as error:
-            too_large = isinstance(error, FileTooLarge) or (
-                isinstance(error, BridgeError) and error.code == "media_too_large"
-            )
-            notice = (
-                "附件超过传输大小上限，请在 ChatGPT 主对话中上传。"
-                if too_large
-                else "附件无法读取或上传，请在 ChatGPT 主对话中上传。"
-            )
-            self.finish(mid, "failed", notice)
-            return True
-        fallback_text = with_quote_hint(text, quote.hint)
-        with s._transaction():
-            s.db.execute(
-                "UPDATE native_in SET state='sending',attempts=attempts+1 WHERE mid=?",
-                (mid,),
-            )
+                notice = (
+                    "附件超过传输大小上限，请在 ChatGPT 主对话中上传。"
+                    if too_large
+                    else "附件无法读取或上传，请在 ChatGPT 主对话中上传。"
+                )
+                self.finish(mid, "failed", notice + ("同批次未提交。" if batch else ""))
+                return True
+            fallback_text = with_quote_hint(text, quote.hint)
+            if batch:
+                with s._transaction():
+                    s.db.execute(
+                        "INSERT INTO native_in_batch_payloads VALUES(?,?,?)",
+                        (batch["id"], fallback_text, json.dumps(file_ids)),
+                    )
+        self.finish(mid, "sending", reserve=True)
         try:
-            request = (row["request_id"], b.account_id, file_ids)
+            request = (request_id, b.account_id, file_ids)
             if quote.target:
                 referenced_text = fallback_text if quote.selected or not (text or file_ids) else text
                 r = await self.client.send(
@@ -251,17 +311,18 @@ class Incoming:
                 and not (isinstance(r.body, dict) and r.body.get("id"))
                 and (quote.target or (not fallback_text and file_ids))
             ):
-                r = await self.client.send(
-                    b.room_id, fallback_text or "[微信附件]", *request
-                )
+                fallback_text = fallback_text or "[微信附件]"
+                if batch:
+                    with s._transaction():
+                        s.db.execute(
+                            "UPDATE native_in_batch_payloads SET text=? WHERE batch_id=?",
+                            (fallback_text, batch["id"]),
+                        )
+                r = await self.client.send(b.room_id, fallback_text, *request)
         except (NotConnected, AuthUnavailable):
             # The room POST was not written, or no access token was available to issue one.
-            with s._transaction():
-                s.db.execute(
-                    "UPDATE native_in SET state='queued',retry=? WHERE mid=?",
-                    (s.clock() + 2 ** min(7, row["attempts"] + 1), mid),
-                )
-                s.event("dot_connect_retry", mid)
+            self.finish(mid, "queued", retry=s.clock() + 2 ** min(7, row["attempts"] + 1))
+            s.event("dot_connect_retry", mid)
             return False
         except (NetworkError, DotProtocolError):
             s.event("dot_post_result_unknown", mid)
@@ -274,25 +335,20 @@ class Incoming:
         if (
             r.status in (200, 201)
             and isinstance(r.body, dict)
-            and r.body.get("request_id") == row["request_id"]
+            and r.body.get("request_id") == request_id
         ):
-            with s._transaction():
-                s.db.execute("UPDATE native_in SET state='accepted' WHERE mid=?", (mid,))
-                s.remember_incoming_reference(row["request_id"], r.body.get("id"))
+            self.finish(mid, "accepted", dot_mid=r.body.get("id"))
         elif r.status == 429:
             from wechat_dot_bridge.send_recovery import retry_delay
 
             delay = retry_delay(r.headers.get("Retry-After"), s.clock()) or 2 ** min(
                 8, row["attempts"] + 1
             )
-            s.db.execute(
-                "UPDATE native_in SET state='queued',retry=? WHERE mid=?",
-                (s.clock() + delay, mid),
-            )
+            self.finish(mid, "queued", retry=s.clock() + delay)
         elif r.status >= 500 or 200 <= r.status < 300 or (
             r.status in (400, 422) and isinstance(r.body, dict) and r.body.get("id")
         ):
             self.finish(mid, "verify")
         else:
-            self.finish(mid, "failed", "DOT 未接受这条微信来信，请检查状态。")
+            self.finish(mid, "failed", "DOT 未接受这批微信来信，请检查状态。")
         return True

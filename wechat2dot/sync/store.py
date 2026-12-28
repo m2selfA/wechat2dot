@@ -13,7 +13,7 @@ from wechat_dot_bridge.message_format import (
     partial_quote,
     reference_id,
 )
-from wechat_dot_bridge.store import Store
+from wechat_dot_bridge.store import MAX_INBOUND_BYTES, Store
 from wechat2dot.dot.client import DotError, ident
 
 
@@ -83,6 +83,18 @@ class NativeStore(Store):
             CREATE TABLE IF NOT EXISTS native_in(
                 mid TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
                 attempts INTEGER DEFAULT 0,retry REAL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS native_in_batches(
+                id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
+                opened_at REAL NOT NULL, last_at REAL NOT NULL, retry REAL NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0, reply_mid TEXT);
+            CREATE TABLE IF NOT EXISTS native_in_batch_payloads(
+                batch_id TEXT PRIMARY KEY REFERENCES native_in_batches(id) ON DELETE CASCADE,
+                text TEXT NOT NULL, file_ids TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS native_in_batch_members(
+                mid TEXT PRIMARY KEY REFERENCES native_in(mid) ON DELETE CASCADE,
+                batch_id TEXT NOT NULL REFERENCES native_in_batches(id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL, UNIQUE(batch_id,ordinal));
+            CREATE INDEX IF NOT EXISTS native_in_batch_state ON native_in_batches(state,retry,opened_at);
             CREATE TABLE IF NOT EXISTS native_in_refs(
                 mid TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                 dot_mid TEXT NOT NULL);
@@ -189,6 +201,7 @@ class NativeStore(Store):
                 "UPDATE native_out SET state='uncertain' WHERE state='sending'"
             )
             self.db.execute("UPDATE native_in SET state='verify' WHERE state='sending'")
+            self.db.execute("UPDATE native_in_batches SET state='verify' WHERE state='sending'")
             for row in self.db.execute(
                 "SELECT mid FROM native_in WHERE state='approval_reserved'"
             ):
@@ -333,6 +346,14 @@ class NativeStore(Store):
                WHERE i.request_id=? AND i.state IN ('accepted','sending','verify','uncertain')""",
             (dot_mid, request),
         )
+        self.db.execute(
+            """INSERT OR IGNORE INTO native_in_refs(mid,dot_mid)
+               SELECT x.mid,? FROM native_in_batch_members x
+               JOIN native_in_batches b ON b.id=x.batch_id
+               JOIN native_in i ON i.mid=x.mid
+               WHERE b.request_id=? AND i.state IN ('accepted','sending','verify','uncertain')""",
+            (dot_mid, request),
+        )
 
     def remember_sent_reference(self, binding, source, response, reply):
         sid = reference_id(response.get("message_id"))
@@ -470,6 +491,107 @@ class NativeStore(Store):
                 )
                 self.put("in_cursor", row["rowid"])
             return len(rows)
+
+    def prepare_incoming_batch(self, mid, *, window=1.2, max_wait=4.0, max_items=8):
+        """Durably collect a bounded consecutive owner-message burst and return it when sealed."""
+        commands = (
+            "/status", "/debug", "/pause", "/resume", "/help", "/ping",
+            "/accept", "/accept-conv", "/accept-always", "/decline",
+        )
+        now = self.clock()
+        with self._transaction():
+            existing = self.db.execute(
+                """SELECT b.* FROM native_in_batches b
+                   JOIN native_in_batch_members m ON m.batch_id=b.id
+                   WHERE m.mid=?""", (mid,)
+            ).fetchone()
+            if existing and existing["state"] != "collecting":
+                members = self.db.execute(
+                    """SELECT i.*,m.text,m.rowid AS message_order FROM native_in_batch_members x
+                       JOIN native_in i ON i.mid=x.mid JOIN messages m ON m.id=i.mid
+                       WHERE x.batch_id=? ORDER BY x.ordinal""", (existing["id"],)
+                ).fetchall()
+                return existing, members
+            if not existing:
+                first = self.db.execute(
+                    """SELECT i.mid,m.text,m.created_at,m.context_token,m.rowid AS message_order FROM native_in i
+                       JOIN messages m ON m.id=i.mid WHERE i.mid=? AND i.state='queued' AND i.attempts=0""", (mid,)
+                ).fetchone()
+                if not first or self.has_quote(mid) or (first["text"].strip().lower().split() or [""])[0] in commands:
+                    return None, []
+                batch_id = "ib_" + digest("owner-batch:" + mid)[:40]
+                batch_request = request_id(batch_id)
+                self.db.execute(
+                    "INSERT INTO native_in_batches(id,request_id,state,opened_at,last_at) VALUES(?,?,'collecting',?,?)",
+                    (batch_id, batch_request, first["created_at"], first["created_at"]),
+                )
+                self.db.execute(
+                    "INSERT INTO native_in_batch_members VALUES(?,?,0)", (mid, batch_id)
+                )
+                batch = self.db.execute("SELECT * FROM native_in_batches WHERE id=?", (batch_id,)).fetchone()
+                last_order, last_at, count = first["message_order"], first["created_at"], 1
+                context_token = first["context_token"]
+            else:
+                batch = existing
+                latest = self.db.execute(
+                    """SELECT x.ordinal,m.rowid AS message_order,m.created_at,m.context_token FROM native_in_batch_members x
+                       JOIN messages m ON m.id=x.mid WHERE x.batch_id=? ORDER BY x.ordinal DESC LIMIT 1""",
+                    (batch["id"],),
+                ).fetchone()
+                last_order, last_at = latest["message_order"], latest["created_at"]
+                count = latest["ordinal"] + 1
+                context_token = latest["context_token"]
+
+            batch_texts = [row[0] for row in self.db.execute(
+                """SELECT m.text FROM native_in_batch_members x
+                   JOIN messages m ON m.id=x.mid WHERE x.batch_id=? ORDER BY x.ordinal""",
+                (batch["id"],),
+            )]
+            text_bytes = sum(len(value.encode("utf-8")) for value in batch_texts)
+            nonempty_texts = sum(bool(value) for value in batch_texts)
+            text_bytes += max(0, nonempty_texts - 1) * 2
+            owner = self._binding()
+            candidates = self.db.execute(
+                """SELECT i.mid,i.state,i.attempts,m.text,m.created_at,m.context_token,m.rowid AS message_order
+                   FROM messages m LEFT JOIN native_in i ON i.mid=m.id
+                   WHERE m.rowid>? AND m.account=? AND m.peer=?
+                   ORDER BY m.rowid LIMIT ?""",
+                (last_order, owner["id"], owner["owner"], max_items - count),
+            ).fetchall()
+            for candidate in candidates:
+                if candidate["state"] != "queued" or candidate["attempts"] != 0 or candidate["context_token"] != context_token:
+                    break
+                if self.has_quote(candidate["mid"]) or (candidate["text"].strip().lower().split() or [""])[0] in commands:
+                    break
+                candidate_bytes = len(candidate["text"].encode("utf-8"))
+                separator_bytes = 2 if candidate["text"] and nonempty_texts else 0
+                if text_bytes + separator_bytes + candidate_bytes > MAX_INBOUND_BYTES:
+                    break
+                if candidate["created_at"] - last_at > window or candidate["created_at"] - batch["opened_at"] > max_wait:
+                    break
+                count += 1
+                text_bytes += separator_bytes + candidate_bytes
+                nonempty_texts += bool(candidate["text"])
+                self.db.execute(
+                    "INSERT INTO native_in_batch_members VALUES(?,?,?)",
+                    (candidate["mid"], batch["id"], count - 1),
+                )
+                last_at = candidate["created_at"]
+            self.db.execute(
+                "UPDATE native_in_batches SET last_at=? WHERE id=? AND state='collecting'",
+                (last_at, batch["id"]),
+            )
+            batch = self.db.execute("SELECT * FROM native_in_batches WHERE id=?", (batch["id"],)).fetchone()
+            members = self.db.execute(
+                """SELECT i.*,m.text,m.rowid AS message_order FROM native_in_batch_members x
+                   JOIN native_in i ON i.mid=x.mid JOIN messages m ON m.id=i.mid
+                   WHERE x.batch_id=? ORDER BY x.ordinal""", (batch["id"],)
+            ).fetchall()
+            sealed = count >= max_items or now - batch["last_at"] >= window or now - batch["opened_at"] >= max_wait
+            if sealed:
+                self.db.execute("UPDATE native_in_batches SET state='ready' WHERE id=? AND state='collecting'", (batch["id"],))
+                batch = self.db.execute("SELECT * FROM native_in_batches WHERE id=?", (batch["id"],)).fetchone()
+            return batch, members
 
     def history(self):
         return dict(

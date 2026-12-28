@@ -116,7 +116,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.s.close)
         self.reader = RoomReader(self.s, self.room, B)
         self.out = Outgoing(self.s, self.room, B, client=self.wx)
-        self.inbox = Incoming(self.s, self.room, B, 86400)
+        self.inbox = Incoming(self.s, self.room, B, 86400, batch_window_seconds=0)
 
     def add(self, mid, text, **opts):
         it = dict(
@@ -588,6 +588,187 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await self.inbox.tick(self.reader.read)
         self.assertEqual(self.room.sent[-1][0], "语音转写")
         self.assertEqual(self.room.sent[-1][2], [])
+
+    async def test_short_wechat_burst_is_one_dot_request_after_quiet_window(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("先看图片", "batch-a", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.assertEqual(self.room.sent, [])
+
+        self.now += 0.5
+        self.inbound("图里有什么？", "batch-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.assertEqual(self.room.sent, [])
+
+        self.now += 1.2
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual(len(self.room.sent), 1)
+        self.assertEqual(self.room.sent[0][0], "先看图片\n\n图里有什么？")
+        self.assertEqual(self.s.status()["inbox"], {"accepted": 2, "handled": 1})
+
+    async def test_batch_backlog_never_merges_more_than_four_seconds_of_messages(self):
+        self.inbox.batch_window_seconds = 1.2
+        for index in range(8):
+            self.inbound(str(index), f"backlog-{index}", "context1")
+            self.now += 1
+        self.now += 20
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["0\n\n1\n\n2\n\n3\n\n4"])
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual(self.room.sent[1][0], "5\n\n6\n\n7")
+
+    async def test_batch_text_limit_splits_without_truncating_utf8(self):
+        from wechat_dot_bridge.store import MAX_INBOUND_BYTES
+
+        self.inbox.batch_window_seconds = 1.2
+        text = "图" * (MAX_INBOUND_BYTES // 3)
+        self.inbound(text, "bytes-a", "context1")
+        self.inbound("tail", "bytes-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 1.3
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], [text, "tail"])
+
+    async def test_batch_unknown_without_echo_is_uncertain_never_replayed(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("one", "unknown-a", "context1")
+        self.inbound("two", "unknown-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 1.3
+        self.room.behavior = NetworkError()
+        with self.assertRaises(NetworkError):
+            await self.inbox.tick(self.reader.read)
+        self.room.behavior = None
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual(self.s.status()["inbox"], {"uncertain": 2, "handled": 1})
+        self.s.close()
+        self.open()
+        self.s.recover()
+        self.now += 30
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.assertEqual(len(self.room.sent), 1)
+
+    async def test_existing_batch_is_not_split_when_window_disabled(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("one", "disable-a", "context1")
+        self.inbound("two", "disable-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.inbox.batch_window_seconds = 0
+        self.now += 1.3
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["one\n\ntwo"])
+
+    async def test_batch_max_wait_prevents_rolling_window_starvation(self):
+        self.inbox.batch_window_seconds = 1.2
+        for index in range(5):
+            self.inbound(str(index), f"rolling-{index}", "context1")
+            sent = await self.inbox.tick(self.reader.read)
+            self.assertEqual(sent, index == 4)
+            self.now += 1
+        self.assertEqual([item[0] for item in self.room.sent], ["0\n\n1\n\n2\n\n3\n\n4"])
+
+    async def test_legacy_attempted_message_keeps_original_request_when_batching_enabled(self):
+        from wechat2dot.dot.http import NotConnected
+
+        self.inbound("legacy", "legacy-batch", "context1")
+        self.room.behavior = NotConnected()
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        request = self.room.sent[0][1]
+        self.room.behavior = None
+        self.inbox.batch_window_seconds = 1.2
+        self.now += 4
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[1] for item in self.room.sent], [request, request])
+
+    async def test_batch_never_swallows_approval_command_arguments(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("before", "approval-batch-a", "context1")
+        self.inbound("/accept unknown-code", "approval-batch-command", "context1")
+        self.inbound("after", "approval-batch-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 1.3
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["before"])
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["before", "after"])
+
+    async def test_context_change_is_a_batch_boundary(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("前一段", "context-batch-a", "context1")
+        self.inbound("新上下文", "context-batch-b", "context2")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 1.3
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["前一段"])
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["前一段", "新上下文"])
+
+    async def test_batch_hard_cap_closes_first_group_without_losing_next_message(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbox.batch_max_items = 2
+        for index, text in enumerate(("one", "two", "three")):
+            self.inbound(text, f"cap-{index}", "context1")
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual(len(self.room.sent), 1)
+        self.assertEqual(self.room.sent[0][0], "one\n\ntwo")
+        self.assertEqual(self.s.db.execute(
+            "SELECT count(*) FROM native_in_batch_members"
+        ).fetchone()[0], 2)
+        self.now += 1.3
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual([item[0] for item in self.room.sent], ["one\n\ntwo", "three"])
+
+    async def test_uncertain_batch_reconciles_by_one_request_echo_without_replay(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("看图", "uncertain-batch-a", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 0.3
+        self.inbound("识别主体", "uncertain-batch-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 1.3
+        self.room.behavior = NetworkError()
+        with self.assertRaises(NetworkError):
+            await self.inbox.tick(self.reader.read)
+        request = self.room.sent[0][1]
+        self.assertEqual(self.room.sent[0][0], "看图\n\n识别主体")
+        self.assertEqual(len(self.room.sent), 1)
+
+        self.room.behavior = None
+        echo = self.add("batch-echo", "看图\n\n识别主体", request_id=request)
+        echo["account_user_id"] = "owner"
+        self.s.close()
+        self.open()
+        self.s.recover()
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual(self.s.db.execute(
+            "SELECT count(*) FROM native_in WHERE mid IN (SELECT mid FROM native_in_batch_members) AND state='accepted'"
+        ).fetchone()[0], 2)
+        self.assertEqual(self.s.db.execute(
+            "SELECT state FROM native_in_batches"
+        ).fetchone()[0], "accepted")
+        self.assertEqual(len(self.room.sent), 1)
+
+    async def test_collecting_batch_survives_store_reopen(self):
+        self.inbox.batch_window_seconds = 1.2
+        self.inbound("第一段", "restart-batch-a", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        batch = self.s.db.execute("SELECT id,state FROM native_in_batches").fetchone()
+        self.assertEqual(batch["state"], "collecting")
+        self.s.close()
+        self.open()
+        self.inbox.batch_window_seconds = 1.2
+
+        self.now += 0.4
+        self.inbound("第二段", "restart-batch-b", "context1")
+        self.assertFalse(await self.inbox.tick(self.reader.read))
+        self.now += 1.3
+        self.assertTrue(await self.inbox.tick(self.reader.read))
+        self.assertEqual(len(self.room.sent), 1)
+        self.assertEqual(self.room.sent[0][0], "第一段\n\n第二段")
+        batch = self.s.db.execute("SELECT state FROM native_in_batches").fetchone()
+        self.assertEqual(batch["state"], "accepted")
 
     async def test_native_inbox_accepts_more_than_legacy_mcp_capacity(self):
         batch = [

@@ -33,7 +33,7 @@ class NativeQuoteTests(unittest.IsolatedAsyncioTestCase):
         self.posts, self.messages, self.responses = [], [], []
         self.include_receipt_id = True
         self.dot = SimpleNamespace(send=self.send_dot, messages=AsyncMock(side_effect=self.read_dot))
-        self.incoming = Incoming(self.store, self.dot, self.binding, 86400)
+        self.incoming = Incoming(self.store, self.dot, self.binding, 86400, batch_window_seconds=0)
         self.reader = RoomReader(self.store, self.dot, self.binding)
         await self.reader.read()
         self.read = AsyncMock(wraps=self.reader.read)
@@ -176,7 +176,7 @@ class NativeQuoteTests(unittest.IsolatedAsyncioTestCase):
         self.store = NativeStore(directory, clock=lambda: self.now)
         self.addCleanup(self.store.close)
         self.receive(111, "Which reminder?", {"svr_id": str(receipt_id)})
-        incoming = Incoming(self.store, self.dot, self.binding, 86400)
+        incoming = Incoming(self.store, self.dot, self.binding, 86400, batch_window_seconds=0)
         await incoming.tick(self.read)
         text, _, files, target = self.posts[-1]
         self.assertEqual(text, "Which reminder?\n\n[微信引用 · 此前回复] " + notice)

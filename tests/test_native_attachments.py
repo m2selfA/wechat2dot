@@ -128,7 +128,8 @@ class NativeAttachmentDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.store = NativeStore(Path(tmp.name).resolve() / "state")
+        self.now = 1800000000.0
+        self.store = NativeStore(Path(tmp.name).resolve() / "state", clock=lambda: self.now)
         self.addCleanup(self.store.close)
         self.store.import_binding(
             dict(id="bot", owner="owner", token="fixture", base_url="https://ilinkai.weixin.qq.com")
@@ -140,7 +141,7 @@ class NativeAttachmentDeliveryTests(unittest.IsolatedAsyncioTestCase):
             upload_file=AsyncMock(return_value="file-room"),
             send=AsyncMock(side_effect=self.accept),
         )
-        self.incoming = Incoming(self.store, self.client, binding, 86400)
+        self.incoming = Incoming(self.store, self.client, binding, 86400, batch_window_seconds=0)
 
     async def accept(self, room, text, request_id, account, files):
         return Response(201, {"request_id": request_id}, {})
@@ -169,6 +170,44 @@ class NativeAttachmentDeliveryTests(unittest.IsolatedAsyncioTestCase):
             attachment = self.store.attachment_metadata(mid)[0]
             self.store.finish_attachment(attachment["attachment_id"], b"example")
         return mid
+
+    async def test_batch_rejected_retry_reuses_uploaded_payload(self):
+        self.incoming.batch_window_seconds = 1.2
+        self.add_attachment(caption="image")
+        self.assertFalse(await self.incoming.tick(AsyncMock()))
+        self.now += 1.3
+        self.client.upload_file.side_effect = ["file-first", "file-second"]
+        self.client.send.side_effect = [Response(429, {}, {"Retry-After": "2"}),
+                                       Response(400, {}, {})]
+        self.assertTrue(await self.incoming.tick(AsyncMock()))
+        self.assertFalse(await self.incoming.tick(AsyncMock()))
+        self.now += 3
+        self.assertTrue(await self.incoming.tick(AsyncMock()))
+        self.client.upload_file.assert_awaited_once()
+        self.assertEqual(self.client.send.await_args_list[0].args,
+                         self.client.send.await_args_list[1].args)
+
+    async def test_image_then_question_batch_into_one_dot_turn(self):
+        self.incoming.batch_window_seconds = 1.2
+        self.add_attachment(caption="请看这张图")
+        self.assertFalse(await self.incoming.tick(AsyncMock()))
+        self.client.send.assert_not_awaited()
+
+        self.now += 0.5
+        self.store.ingest("bot", [dict(
+            source_id="image-followup", peer="owner", text="图里有什么？",
+            created_at=self.now, context_token=None,
+        )], "image-followup")
+        self.assertFalse(await self.incoming.tick(AsyncMock()))
+        self.now += 1.3
+        self.assertTrue(await self.incoming.tick(AsyncMock()))
+
+        self.client.upload_file.assert_awaited_once()
+        self.client.send.assert_awaited_once()
+        args = self.client.send.await_args.args
+        self.assertEqual(args[1], "请看这张图\n\n图里有什么？")
+        self.assertEqual(args[4], ["file-room"])
+        self.assertEqual(self.store.status()["inbox"], {"accepted": 2})
 
     async def test_pure_attachment_has_no_caption_and_authored_caption_is_kept(self):
         for caption in ("", "请看附件", "[微信附件]"):

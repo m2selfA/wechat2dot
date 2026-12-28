@@ -185,6 +185,17 @@ class RoomReader:
                                      AND state IN ('sending','verify','uncertain')""",
                             (item["request_id"],),
                         )
+                        s.db.execute(
+                            """UPDATE native_in SET state='accepted' WHERE mid IN
+                               (SELECT x.mid FROM native_in_batch_members x
+                                JOIN native_in_batches b ON b.id=x.batch_id
+                                WHERE b.request_id=?) AND state IN ('sending','verify','uncertain')""",
+                            (item["request_id"],),
+                        )
+                        s.db.execute(
+                            "UPDATE native_in_batches SET state='accepted',reply_mid=? WHERE request_id=? AND state IN ('sending','verify','uncertain')",
+                            (item["id"], item["request_id"]),
+                        )
                         if not item.get("deleted_at"):
                             s.remember_incoming_reference(item["request_id"], item["id"])
                     if sender_of(item) in b.dot_members and not item.get("deleted_at"):
