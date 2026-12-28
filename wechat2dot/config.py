@@ -51,6 +51,8 @@ class Config:
     mcp_port: int = 8765
     mcp_bearer_key: str = ""
     mcp_allowed_hosts: list[str] = field(default_factory=list)
+    mcp_tls_cert: str = ""
+    mcp_tls_key: str = ""
     old_locks: str = ""
     legacy_state: str = ""
     credentials: str = "file" if Path("/.dockerenv").exists() else "keyring"
@@ -80,6 +82,8 @@ class Config:
             or type(self.mcp_port) is not int
             or not isinstance(self.mcp_bearer_key, str)
             or not isinstance(self.mcp_allowed_hosts, list)
+            or not isinstance(self.mcp_tls_cert, str)
+            or not isinstance(self.mcp_tls_key, str)
         ):
             raise ValueError("invalid_config")
         if self.mcp_bearer_key and not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", self.mcp_bearer_key):
@@ -92,7 +96,11 @@ class Config:
         from .http_mcp import validate_listener
 
         validation_key = self.mcp_bearer_key or ("A" * 43 if not self.mcp_enabled else "")
-        validate_listener(self.mcp_host, self.mcp_port, validation_key)
+        validate_listener(self.mcp_host, self.mcp_port, validation_key, self.mcp_tls_cert, self.mcp_tls_key)
+        if self.mcp_tls_cert:
+            from .http_mcp import validate_tls_files
+
+            validate_tls_files(self.mcp_tls_cert, self.mcp_tls_key)
         if self.chatgpt_proxy:
             from wechat_dot_bridge.net_transport import NetworkFailure, proxy_port
 
@@ -165,6 +173,9 @@ class Config:
             del settings["mcp_bearer_key"]
         if not self.mcp_allowed_hosts:
             del settings["mcp_allowed_hosts"]
+        if not self.mcp_tls_cert:
+            del settings["mcp_tls_cert"]
+            del settings["mcp_tls_key"]
         if self.inbound_file_mib == DEFAULT_INBOUND_FILE_MIB:
             # Older releases reject options they do not recognize.
             del settings["inbound_file_mib"]

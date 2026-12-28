@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add an opt-in native HTTP MCP endpoint with loopback default, remote Bearer-key enforcement, exact Host allowlisting, bounded request/session/rate limits, and owner-pinned Dot task tools.
+- Add an opt-in native HTTP MCP endpoint with loopback default and direct HTTPS for authenticated non-loopback binds, exact Host allowlisting, bounded request/session/rate limits, and owner-pinned Dot task tools.
 
 ## 2.0.0a4
 

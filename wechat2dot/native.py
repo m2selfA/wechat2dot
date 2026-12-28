@@ -493,7 +493,8 @@ async def service_loop(root, config, s, stack):
         from .http_mcp import serve_http_mcp
 
         jobs.append(asyncio.create_task(
-            serve_http_mcp(config.mcp_host, config.mcp_port, config.mcp_bearer_key, http_tasks, s, config.mcp_allowed_hosts)
+            serve_http_mcp(config.mcp_host, config.mcp_port, config.mcp_bearer_key, http_tasks, s,
+                           config.mcp_allowed_hosts, config.mcp_tls_cert, config.mcp_tls_key)
         ))
     waiter = asyncio.create_task(stop.wait())
     try:

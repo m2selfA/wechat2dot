@@ -100,10 +100,12 @@ def main(argv=None):
         elif args.command == "mcp":
             command = argparse.ArgumentParser(prog="wechat2dot mcp")
             command.add_argument("action", choices=("enable", "disable", "status"))
-            command.add_argument("--host", help="IP address to bind; non-loopback requires a stored bearer key")
+            command.add_argument("--host", help="IP address to bind; non-loopback requires Bearer key and direct TLS")
             command.add_argument("--port", type=int)
             command.add_argument("--allow-host", action="append", dest="allowed_hosts",
                                  help="Additional exact DNS Host allowed by MCP transport security; repeat for more")
+            command.add_argument("--tls-cert", help="Owner-private PEM certificate for direct HTTPS MCP")
+            command.add_argument("--tls-key", help="Owner-private PEM private key for direct HTTPS MCP")
             values = command.parse_args(remaining)
             from .paths import data_dir
             from .config import Config
@@ -117,6 +119,10 @@ def main(argv=None):
                     config.mcp_port = values.port
                 if values.allowed_hosts is not None:
                     config.mcp_allowed_hosts = values.allowed_hosts
+                if values.tls_cert is not None:
+                    config.mcp_tls_cert = values.tls_cert
+                if values.tls_key is not None:
+                    config.mcp_tls_key = values.tls_key
                 config.validate()
                 config.save(root)
             elif values.action == "disable":
@@ -125,6 +131,7 @@ def main(argv=None):
             result = {"enabled": config.mcp_enabled, "host": config.mcp_host,
                       "port": config.mcp_port, "allowed_hosts": config.mcp_allowed_hosts,
                       "authentication": "bearer" if config.mcp_bearer_key else "loopback_only",
+                      "tls_enabled": bool(config.mcp_tls_cert and config.mcp_tls_key),
                       "restart_required": values.action != "status"}
         elif args.command == "mcp-key":
             command = argparse.ArgumentParser(prog="wechat2dot mcp-key")

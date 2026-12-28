@@ -7,12 +7,16 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
 import secrets
+import ssl
+import stat
 import threading
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from uuid import uuid4
 
 import mcp_types as types
@@ -26,10 +30,14 @@ def new_bearer_key() -> str:
     return secrets.token_urlsafe(32)
 
 
-def validate_listener(host: str, port: int, key: str) -> tuple[str, int]:
-    """Validate an IP-only bind address and enforce remote authentication."""
+def validate_listener(host: str, port: int, key: str, tls_cert: str = "", tls_key: str = "") -> tuple[str, int]:
+    """Validate IP bind, remote Bearer auth, and direct TLS requirements."""
     if not isinstance(host, str) or not isinstance(port, int) or isinstance(port, bool):
         raise ValueError("invalid_mcp_listener")
+    if not isinstance(tls_cert, str) or not isinstance(tls_key, str):
+        raise ValueError("invalid_mcp_tls_config")
+    if bool(tls_cert) != bool(tls_key):
+        raise ValueError("invalid_mcp_tls_config")
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
@@ -42,7 +50,27 @@ def validate_listener(host: str, port: int, key: str) -> tuple[str, int]:
         raise ValueError("mcp_remote_key_required")
     if key and not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", key):
         raise ValueError("invalid_mcp_remote_key")
+    if not address.is_loopback and not tls_cert:
+        raise ValueError("mcp_remote_tls_required")
     return str(address), port
+
+
+def validate_tls_files(cert_path: str, key_path: str) -> None:
+    """Require an absolute, owner-private PEM certificate/key pair that loads."""
+    try:
+        cert, key = Path(cert_path), Path(key_path)
+        if (not cert.is_absolute() or not key.is_absolute() or cert.is_symlink() or key.is_symlink()
+                or not cert.is_file() or not key.is_file()):
+            raise ValueError
+        if os.name == "posix":
+            for path in (cert, key):
+                info = path.stat()
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                    raise ValueError
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key))
+    except (OSError, ssl.SSLError, TypeError, ValueError):
+        raise ValueError("invalid_mcp_tls_files") from None
 
 
 def authorize_request(headers, key: str) -> bool:
@@ -307,7 +335,8 @@ class HTTPMCPAdapter(SDKAdapter):
                                     structuredContent=value, isError=False)
 
 
-async def serve_http_mcp(host: str, port: int, key: str, tasks: DotTasks, store, allowed_hosts=()):
+async def serve_http_mcp(host: str, port: int, key: str, tasks: DotTasks, store, allowed_hosts=(),
+                         tls_cert: str = "", tls_key: str = ""):
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
@@ -315,6 +344,9 @@ async def serve_http_mcp(host: str, port: int, key: str, tasks: DotTasks, store,
     from uvicorn import Config as UvicornConfig, Server as UvicornServer
     from wechat_dot_bridge.sdk_adapter import _private_sdk_logging
 
+    validate_listener(host, port, key, tls_cert, tls_key)
+    if tls_cert:
+        validate_tls_files(tls_cert, tls_key)
     adapter = HTTPMCPAdapter(tasks, store)
     host_header = f"[{host}]:*" if ":" in host else f"{host}:*"
     host_allowlist = [host_header, *(f"{name}:*" for name in allowed_hosts)]
@@ -335,8 +367,11 @@ async def serve_http_mcp(host: str, port: int, key: str, tasks: DotTasks, store,
     if key:
         app = BearerAuth(app, key)
     app = RequestRateLimit(app)
-    server = UvicornServer(UvicornConfig(app, host=host, port=port, log_config=None,
-                                         access_log=False, proxy_headers=False, log_level="warning", lifespan="on"))
+    server = UvicornServer(UvicornConfig(
+        app, host=host, port=port, log_config=None,
+        access_log=False, proxy_headers=False, log_level="warning", lifespan="on",
+        ssl_certfile=tls_cert or None, ssl_keyfile=tls_key or None,
+    ))
     server.install_signal_handlers = lambda: None
     serve_task = asyncio.create_task(server.serve())
     try:
