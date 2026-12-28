@@ -106,7 +106,7 @@ class WeChatMarkdown(unittest.TestCase):
         self.assertEqual(
             result,
             (
-                "数学\n\n中文 + *English*，公式 `a_b + c`，价格 $5 和 $10。\n\n"
+                "**数学**\n\n中文 + *English*，公式 `a_b + c`，价格 $5 和 $10。\n\n"
                 "`$原样$ *不动*`\n\n> ~~~\n> $保持$ _保持_\n> ~~~\n\n"
                 "```\n\\frac{1}{2}\n\n+x\n```\n\n```\na+b\n```"
             ),
@@ -120,6 +120,15 @@ class WeChatMarkdown(unittest.TestCase):
         )
         layout_blocks(source, render_links=lambda t: t, image_urls=urls)
         self.assertEqual(urls, ["https://img.test/" + n for n in ("a", "0", "1", "2")])
+
+    def test_heading_bold_markers_survive_the_final_wechat_filter(self):
+        blocks = layout_blocks(
+            "# 结论\n\n## 下一步", render_links=lambda text: text
+        )
+        rendered = "".join(
+            block.text for block in filter_blocks(blocks, _MARKDOWN_LINKS)
+        )
+        self.assertEqual(rendered, "**结论**\n\n**下一步**")
 
     def test_chatgpt_math_delimiters_and_adjacent_currency(self):
         source = "预算$5，公式$x^2$，另有 \\(a+b\\)。\n\n\\[\\sum_i\n+x\\]\n\n$$5 + 1$$"

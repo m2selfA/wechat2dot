@@ -416,7 +416,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         reply, first, second = self.wx.calls
         body = reply["text"]
         for expected in (
-            "## 同步进度",
+            "**同步进度**",
             "模块",
             "结果",
             "耗时",
@@ -539,7 +539,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             )
         ]
         self.assertGreater(len(stored), 1)
-        self.assertTrue(stored[0][1].startswith("## 进度\n\n"))
+        self.assertTrue(stored[0][1].startswith("**进度**\n\n"))
+
         self.wx.result = BridgeError("http_rate_limited")
         self.assertTrue(await self.out.tick())
         retry_at = self.s.get("wx_retry")
@@ -1265,7 +1266,7 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         await self.stable()
         self.now += 3  # Push coalescing window.
         self.assertTrue(await self.out.tick())
-        self.assertEqual(self.wx.calls[0]["text"], text)
+        self.assertEqual(self.wx.calls[0]["text"], "**同一个通知**\n\n**同一条正文**")
 
     async def test_unknown_protocol_does_not_advance_anchor(self):
         self.room.items.append({"id": "bad", "created_at": self.now})

@@ -450,14 +450,22 @@ def layout_blocks(text, *, render_links, image_urls=None):
                     blocks.append((LayoutBlock("list", record + suffix), None))
                 continue
             rendered = render("".join(source), table=True)
-        elif kind == "heading" and token.markup in {"=", "-"}:
-            if len(source) == 2:
-                heading = source[0].strip()
-                rendered = render(f"{'#' * int(token.tag[1:])} {heading}")
-                rendered += _end_of_line(source[-1])
-            else:
-                # ATX headings are one line. Joining could discard hard breaks.
+        elif kind == "heading":
+            inline = next((child for child in children if child.type == "inline"), None)
+            if inline is None or any(
+                child.type in {"hardbreak", "softbreak"} for child in inline.children or ()
+            ):
+                # Multi-line Setext headings preserve their exact source and breaks.
                 rendered = "".join(source)
+            else:
+                heading = inline.content.strip()
+                rendered = render(heading) if heading else ""
+                if rendered and not any(
+                    nested.type == "strong_open"
+                    for nested in _inline_tokens(inline.children or ())
+                ):
+                    rendered = f"**{rendered}**"
+                rendered += _end_of_line(source[-1])
         else:
             rendered = _render_prose(source, children, start, kind, render)
         blocks.append((LayoutBlock(kind, rendered + trailing), definition))

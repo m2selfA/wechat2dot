@@ -10,6 +10,33 @@ def render(source, transform=lambda text: text):
 
 
 class NativeLayoutBlocks(unittest.TestCase):
+    def test_headings_use_supported_bold_markers_and_preserve_inline_links(self):
+        source = (
+            "# 结果\n\n"
+            "第二节\n=======\n\n"
+            "### 参考 [协议](https://example.com/protocol)\n\n"
+            "```md\n# 代码中的标题\n```"
+        )
+        self.assertEqual(
+            render(source),
+            (
+                "**结果**\n\n"
+                "**第二节**\n\n"
+                "**参考 [协议](https://example.com/protocol)**\n\n"
+                "```md\n# 代码中的标题\n```"
+            ),
+        )
+
+    def test_heading_preserves_existing_bold_without_double_wrapping(self):
+        self.assertEqual(render("# **重点**"), "**重点**")
+        self.assertEqual(render("## 结论：**已完成**"), "结论：**已完成**")
+
+    def test_heading_preserves_bold_nested_in_image_alt_text(self):
+        self.assertEqual(
+            render("# ![**重点**](https://example.com/p.png)"),
+            "[**重点**](https://example.com/p.png)",
+        )
+
     def test_short_text_and_existing_markdown_sections_keep_original_spacing(self):
         short = "可以，今晚八点。"
         self.assertEqual(render(short), short)
@@ -17,11 +44,13 @@ class NativeLayoutBlocks(unittest.TestCase):
             "\n## 当前进度\r\n\r\n**重点**和*English*，保留 ~~删除线~~。\r\n"
             "\r\n3. 第三项\r\n   - 子项\r\n\r\n> 引用\r\n> > 嵌套\r\n\r\n***"
         )
-        self.assertEqual(render(markdown), markdown)
+        self.assertEqual(
+            render(markdown), markdown.replace("## 当前进度", "**当前进度**")
+        )
         self.assertEqual(render("第一行\u2028仍然在这一行"), "第一行\u2028仍然在这一行")
 
     def test_known_structures_adapt_without_adding_template_fields(self):
-        self.assertEqual(render("题目\n====\n\n副题\n----"), "# 题目\n\n## 副题")
+        self.assertEqual(render("题目\n====\n\n副题\n----"), "**题目**\n\n**副题**")
         for heading in ("第一行  \n第二行\n===", "第一行\\\n第二行\n==="):
             self.assertEqual(render(heading), heading)
         self.assertEqual(
