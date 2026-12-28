@@ -38,7 +38,7 @@ def _clients():
 
     root = data_dir()
     cfg = Config.load(root, required=False)
-    http = Http(dns=cfg.dns)
+    http = Http(dns=cfg.dns, proxy=cfg.chatgpt_proxy or None)
     tokens = (
         token_store(cfg)
         if (root / "config.toml").exists()

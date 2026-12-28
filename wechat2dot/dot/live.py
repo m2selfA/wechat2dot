@@ -154,15 +154,18 @@ class DotLive:
                     else None
                 )
                 async with aiohttp.ClientSession(
-                    trust_env=True, connector=connector
+                    trust_env=False, connector=connector
                 ) as session:
+                    ws_options = {
+                        "heartbeat": HEARTBEAT_SECONDS,
+                        "autoping": True,
+                        "max_msg_size": MAX_FRAME_BYTES,
+                    }
+                    proxy = getattr(self.client.http, "proxy", None)
+                    if proxy:
+                        ws_options["proxy"] = proxy
                     ws = await asyncio.wait_for(
-                        session.ws_connect(
-                            url,
-                            heartbeat=HEARTBEAT_SECONDS,
-                            autoping=True,
-                            max_msg_size=MAX_FRAME_BYTES,
-                        ),
+                        session.ws_connect(url, **ws_options),
                         SUBSCRIBE_DEADLINE,
                     )
                     try:

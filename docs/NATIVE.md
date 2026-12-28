@@ -8,6 +8,8 @@
 
 向导的 `--no-service` 适用于前台试运行，随后执行 `wechat2dot run`，另开终端看 `wechat2dot status`。后台安装使用 launchd、systemd 用户服务或 Windows 登录计划任务。原生进程读取同一份 `config.toml`，状态保存在 `state/bridge.sqlite3`，运行期间每隔几秒更新 `status.json`。Mac 默认数据目录是 `~/Library/Application Support/wechat2dot`。可通过 `wechat2dot --home "/私有目录" setup` 指定另一位置；之后每条管理命令也要指定该位置。备份整个目录时使用私有存储，系统钥匙串内的凭据需另外保留或重新登录。
 
+需要让 **ChatGPT/Dot 请求**走本机 HTTP 代理时，在私有 `config.toml` 中设置 `chatgpt_proxy = "http://127.0.0.1:10920"`（仅接受回环地址和 HTTP 代理）。它覆盖 Dot 登录、API、实时连接与附件获取；不影响微信 iLink 通道，也不会继承进程级的 `HTTP_PROXY` 环境变量。未设置时 Dot 请求直连。
+
 DOT 实时连接在线时，漏掉房间事件会在下一轮房间补查发现，空闲补查间隔为 15 秒。回复还要经过正文稳定性确认和微信发送，可在手机上核对实际收件时间。
 
 微信引用能匹配到同一绑定会话的原消息时，会同步为 DOT 原生引用。选中的摘录会随回复一起发送。找不到原消息时，桥接会尽量附上短摘录或附件名。

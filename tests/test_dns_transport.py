@@ -122,8 +122,11 @@ class SharedDNSTransportTests(unittest.TestCase):
 
     def test_weixin_login_and_authenticated_poll_use_doh_without_leaking_credentials(self):
         transport.configure_network('google')
+        ambient = {key: 'http://127.0.0.1:10920' for key in
+                   ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY',
+                    'https_proxy', 'http_proxy', 'all_proxy')}
         for login in (True, False):
-            with self.subTest(login=login), self.network([
+            with self.subTest(login=login), patch.dict(os.environ, ambient), self.network([
                     self.response(200, self.answer()), self.response(200, b'{}')]) as (raws, sockets, names, _, dns):
                 if login:
                     LoginClient().start_login()

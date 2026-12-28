@@ -64,7 +64,7 @@ async def service_loop(root, config, s, stack):
     state = s.directory
     configure_network(config.dns)
     media_network(None, config.dns)
-    http = Http(dns=config.dns)
+    http = Http(dns=config.dns, proxy=config.chatgpt_proxy or None)
     auth = Auth(token_store(config), http)
     dot = DotClient(http, auth, max_upload_bytes=config.inbound_file_bytes)
     if not (

@@ -44,6 +44,7 @@ class Config:
     caffeinate: bool = sys.platform == "darwin"
     bot_chat: str = "微信ClawBot"
     dns: str = "system"
+    chatgpt_proxy: str = ""
     old_locks: str = ""
     legacy_state: str = ""
     credentials: str = "file" if Path("/.dockerenv").exists() else "keyring"
@@ -67,8 +68,16 @@ class Config:
             or self.backlog_policy not in ("replay", "archive")
             or self.dns not in ("system", "google")
             or self.credentials not in ("file", "keyring")
+            or not isinstance(self.chatgpt_proxy, str)
         ):
             raise ValueError("invalid_config")
+        if self.chatgpt_proxy:
+            from wechat_dot_bridge.net_transport import NetworkFailure, proxy_port
+
+            try:
+                proxy_port(self.chatgpt_proxy)
+            except NetworkFailure:
+                raise ValueError("invalid_chatgpt_proxy") from None
         if any(
             type(x) is not int or x <= 0
             for x in (self.window, self.retention, self.reply_window_seconds)
@@ -121,6 +130,8 @@ class Config:
     def save(self, root):
         self.validate()
         settings = asdict(self)
+        if not self.chatgpt_proxy:
+            del settings["chatgpt_proxy"]
         if self.inbound_file_mib == DEFAULT_INBOUND_FILE_MIB:
             # Older releases reject options they do not recognize.
             del settings["inbound_file_mib"]

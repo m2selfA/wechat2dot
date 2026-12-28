@@ -125,7 +125,7 @@ async def setup(root, opts):
         cfg.dns = "google"
     configure_network(cfg.dns)
     cfg.save(root)
-    http = Http(dns=cfg.dns)
+    http = Http(dns=cfg.dns, proxy=cfg.chatgpt_proxy or None)
     try:
         auth = Auth(token_store(cfg, migrate=True), http)
         with (
@@ -258,7 +258,7 @@ async def doctor(root, live):
                 )
             except Exception:
                 report[name] = False
-        http = Http(dns=cfg.dns)
+        http = Http(dns=cfg.dns, proxy=cfg.chatgpt_proxy or None)
         try:
             auth = Auth(token_store(cfg), http)
             dot = DotClient(http, auth)

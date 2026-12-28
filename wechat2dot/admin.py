@@ -223,7 +223,7 @@ def execute(name, argv):
             return {"wechat_login_renewed": True}
 
         async def flow():
-            http = Http(dns=cfg.dns)
+            http = Http(dns=cfg.dns, proxy=cfg.chatgpt_proxy or None)
             try:
                 await authorize(
                     Auth(token_store(cfg, migrate=True), http), opts.no_browser

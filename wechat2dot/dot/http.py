@@ -54,8 +54,9 @@ async def read_bounded(stream, limit: int, too_large) -> bytes:
 
 
 class Http:
-    def __init__(self, session=None, dns="system"):
+    def __init__(self, session=None, dns="system", proxy=None):
         self.dns = dns
+        self.proxy = proxy
         self._session = session
 
     async def _client(self):
@@ -68,7 +69,7 @@ class Http:
                 if self.dns == "google"
                 else None
             )
-            self._session = aiohttp.ClientSession(trust_env=True, connector=connector)
+            self._session = aiohttp.ClientSession(trust_env=False, connector=connector)
         return self._session
 
     async def close(self):
@@ -96,6 +97,8 @@ class Http:
             "timeout": aiohttp.ClientTimeout(total=timeout),
             "allow_redirects": False,
         }
+        if self.proxy:
+            options["proxy"] = self.proxy
         if upload is not None:
             data = aiohttp.FormData()
             data.add_field(
@@ -140,9 +143,13 @@ class Http:
             raise NetworkError("file host not allowed")
         session = await self._client()
         try:
-            async with session.get(
-                url, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=False
-            ) as resp:
+            options = {
+                "timeout": aiohttp.ClientTimeout(total=timeout),
+                "allow_redirects": False,
+            }
+            if self.proxy:
+                options["proxy"] = self.proxy
+            async with session.get(url, **options) as resp:
                 if resp.status in (400, 404, 410):
                     raise FileUnavailable()
                 if resp.status != 200:
