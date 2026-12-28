@@ -2,7 +2,8 @@
 
 import json
 import os
-from dataclasses import dataclass, asdict, fields
+import re
+from dataclasses import dataclass, asdict, field, fields
 from pathlib import Path
 import sys
 import tomllib
@@ -45,6 +46,11 @@ class Config:
     bot_chat: str = "微信ClawBot"
     dns: str = "system"
     chatgpt_proxy: str = ""
+    mcp_enabled: bool = False
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8765
+    mcp_bearer_key: str = ""
+    mcp_allowed_hosts: list[str] = field(default_factory=list)
     old_locks: str = ""
     legacy_state: str = ""
     credentials: str = "file" if Path("/.dockerenv").exists() else "keyring"
@@ -69,8 +75,24 @@ class Config:
             or self.dns not in ("system", "google")
             or self.credentials not in ("file", "keyring")
             or not isinstance(self.chatgpt_proxy, str)
+            or type(self.mcp_enabled) is not bool
+            or not isinstance(self.mcp_host, str)
+            or type(self.mcp_port) is not int
+            or not isinstance(self.mcp_bearer_key, str)
+            or not isinstance(self.mcp_allowed_hosts, list)
         ):
             raise ValueError("invalid_config")
+        if self.mcp_bearer_key and not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", self.mcp_bearer_key):
+            raise ValueError("invalid_mcp_remote_key")
+        if any(not isinstance(host, str) or len(host) > 253 or any(
+            not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in host.split(".")
+        ) for host in self.mcp_allowed_hosts):
+            raise ValueError("invalid_mcp_allowed_host")
+        from .http_mcp import validate_listener
+
+        validation_key = self.mcp_bearer_key or ("A" * 43 if not self.mcp_enabled else "")
+        validate_listener(self.mcp_host, self.mcp_port, validation_key)
         if self.chatgpt_proxy:
             from wechat_dot_bridge.net_transport import NetworkFailure, proxy_port
 
@@ -90,8 +112,6 @@ class Config:
             raise ValueError("invalid_inbound_file_mib")
         if self.push_budget is not None and (type(self.push_budget) is not int or self.push_budget < 0):
             raise ValueError("invalid_push_budget")
-        import re
-
         if not isinstance(self.channel_version, str) or not re.fullmatch(
             r"[A-Za-z0-9./+-]{1,128}", self.channel_version
         ):
@@ -122,6 +142,9 @@ class Config:
                 "stream_blocks",
                 "reply_window_seconds",
                 "push_budget",
+                "mcp_enabled",
+                "mcp_port",
+                "mcp_allowed_hosts",
             )
         ):
             raise ValueError("invalid_config")
@@ -132,6 +155,16 @@ class Config:
         settings = asdict(self)
         if not self.chatgpt_proxy:
             del settings["chatgpt_proxy"]
+        if not self.mcp_enabled:
+            del settings["mcp_enabled"]
+        if self.mcp_host == "127.0.0.1":
+            del settings["mcp_host"]
+        if self.mcp_port == 8765:
+            del settings["mcp_port"]
+        if not self.mcp_bearer_key:
+            del settings["mcp_bearer_key"]
+        if not self.mcp_allowed_hosts:
+            del settings["mcp_allowed_hosts"]
         if self.inbound_file_mib == DEFAULT_INBOUND_FILE_MIB:
             # Older releases reject options they do not recognize.
             del settings["inbound_file_mib"]

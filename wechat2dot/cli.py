@@ -25,7 +25,7 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--config", default=os.environ.get("WECHAT2DOT_CONFIG"))
     parser.add_argument("command", choices=["init", "doctor", "demo", "save-key", "allow-callback", "login",
-                                            "dot-login", "dot-probe", *sorted(COMMANDS), *sorted(ENGINE_COMMANDS)])
+                                            "dot-login", "dot-probe", "mcp", "mcp-key", *sorted(COMMANDS), *sorted(ENGINE_COMMANDS)])
     argv = sys.argv[1:] if argv is None else list(argv)
     if not argv or argv[0] in {"--help", "-h"}:
         parser.print_help()
@@ -97,6 +97,49 @@ def main(argv=None):
             values = command.parse_args(remaining)
             from .onboarding import approve_callback
             result = approve_callback(args.config, values.hostname)
+        elif args.command == "mcp":
+            command = argparse.ArgumentParser(prog="wechat2dot mcp")
+            command.add_argument("action", choices=("enable", "disable", "status"))
+            command.add_argument("--host", help="IP address to bind; non-loopback requires a stored bearer key")
+            command.add_argument("--port", type=int)
+            command.add_argument("--allow-host", action="append", dest="allowed_hosts",
+                                 help="Additional exact DNS Host allowed by MCP transport security; repeat for more")
+            values = command.parse_args(remaining)
+            from .paths import data_dir
+            from .config import Config
+            root = data_dir()
+            config = Config.load(root, required=False)
+            if values.action == "enable":
+                config.mcp_enabled = True
+                if values.host is not None:
+                    config.mcp_host = values.host
+                if values.port is not None:
+                    config.mcp_port = values.port
+                if values.allowed_hosts is not None:
+                    config.mcp_allowed_hosts = values.allowed_hosts
+                config.validate()
+                config.save(root)
+            elif values.action == "disable":
+                config.mcp_enabled = False
+                config.save(root)
+            result = {"enabled": config.mcp_enabled, "host": config.mcp_host,
+                      "port": config.mcp_port, "allowed_hosts": config.mcp_allowed_hosts,
+                      "authentication": "bearer" if config.mcp_bearer_key else "loopback_only",
+                      "restart_required": values.action != "status"}
+        elif args.command == "mcp-key":
+            command = argparse.ArgumentParser(prog="wechat2dot mcp-key")
+            command.add_argument("--revoke", action="store_true", help="Clear the stored HTTP MCP bearer key")
+            values = command.parse_args(remaining)
+            from .paths import data_dir
+            from .config import Config
+            from .http_mcp import new_bearer_key
+            root = data_dir()
+            config = Config.load(root, required=False)
+            key = "" if values.revoke else new_bearer_key()
+            config.mcp_bearer_key = key
+            config.save(root)
+            result = {"key_saved": not values.revoke, "key": key or None,
+                      "restart_required": True, "key_printed_once": bool(key)}
         elif args.command == "dot-login":
             command = argparse.ArgumentParser(prog="wechat2dot dot-login")
             command.add_argument("--no-browser", action="store_true")

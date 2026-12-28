@@ -472,6 +472,11 @@ async def service_loop(root, config, s, stack):
         except (NotImplementedError, RuntimeError):
             pass
     s.put("protocol_stop", False)
+    http_tasks = None
+    if config.mcp_enabled:
+        from .http_mcp import DotTasks
+
+        http_tasks = DotTasks(s, dot, b, config.window)
     jobs = [
         asyncio.create_task(room_loop()),
         asyncio.create_task(wx_loop()),
@@ -484,6 +489,12 @@ async def service_loop(root, config, s, stack):
         asyncio.create_task(housekeeping()),
         asyncio.create_task(live.run()),
     ]
+    if http_tasks is not None:
+        from .http_mcp import serve_http_mcp
+
+        jobs.append(asyncio.create_task(
+            serve_http_mcp(config.mcp_host, config.mcp_port, config.mcp_bearer_key, http_tasks, s, config.mcp_allowed_hosts)
+        ))
     waiter = asyncio.create_task(stop.wait())
     try:
         live_jobs = set(jobs)

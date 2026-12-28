@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add an opt-in native HTTP MCP endpoint with loopback default, remote Bearer-key enforcement, exact Host allowlisting, bounded request/session/rate limits, and owner-pinned Dot task tools.
+
 ## 2.0.0a4
 
 - 原生桥支持可选的积压归档。设置 `backlog_policy = "archive"` 后，微信发送窗口恢复时优先发送新回复，旧内容可在 DOT 主对话查看。默认仍按顺序补发。修复暂停期间积压摘要挡住 `/status` 回执的问题（#20）。

@@ -2,7 +2,7 @@
 
 **在微信里接着聊你的 ChatGPT DOT 主对话。** 在微信给 ClawBot 发消息，回到 ChatGPT 就能看到这条消息。在手机或电脑上向同一个 DOT 提问，回复也会送到微信。云端任务写入主对话的提醒同样会转发。
 
-[English](docs/README_EN.md) · [原生运行与排错](docs/NATIVE.md) · [Docker](docs/DOCKER.md) · [AI Native 交流群二维码与有效期](docs/COMMUNITY.md) · [反馈问题](https://github.com/AndreLYL/wechat2dot/issues)
+[English](docs/README_EN.md) · [原生运行与排错](docs/NATIVE.md) · [原生 HTTP MCP](docs/HTTP_MCP.md) · [Docker](docs/DOCKER.md) · [AI Native 交流群二维码与有效期](docs/COMMUNITY.md) · [反馈问题](https://github.com/AndreLYL/wechat2dot/issues)
 
 ## 安装前
 
