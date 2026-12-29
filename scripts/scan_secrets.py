@@ -140,6 +140,42 @@ def git(repo, *arguments, allowed=(0,)):
     return process.stdout, process.returncode
 
 
+def open_worktree_file(path):
+    """Open the final component without following links, including Windows reparse points."""
+    if os.name != "nt":
+        return open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW))
+
+    import msvcrt
+    import pywintypes
+    import win32con
+    import win32file
+
+    try:
+        handle = win32file.CreateFile(
+            str(path), win32con.GENERIC_READ,
+            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+            None, win32con.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+    except pywintypes.error as exc:
+        if exc.winerror in (2, 3):
+            raise FileNotFoundError from None
+        raise OSError("worktree_open_failed") from None
+    try:
+        attributes = win32file.GetFileInformationByHandle(handle)[0]
+        if attributes & (win32con.FILE_ATTRIBUTE_DIRECTORY | win32con.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise OSError("unsafe_worktree_path")
+        raw = handle.Detach()
+    finally:
+        if handle:
+            handle.Close()
+    try:
+        fd = msvcrt.open_osfhandle(raw, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        win32file.CloseHandle(raw)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def scan(repo):
     root_raw, _ = git(repo, "rev-parse", "--show-toplevel")
     root = Path(os.fsdecode(root_raw.rstrip(b"\n")))
@@ -228,11 +264,11 @@ def scan(repo):
             report("worktree", "symlink_path", path)
             continue
         try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            stream = open_worktree_file(target)
         except FileNotFoundError:
             # Deletions are still covered by the reachable history scan.
             continue
-        with os.fdopen(fd, "rb") as file:
+        with stream as file:
             info = os.fstat(file.fileno())
             if not stat.S_ISREG(info.st_mode):
                 report("worktree", "unsupported_file", path)

@@ -35,6 +35,28 @@ wechat2dot mcp enable --host 192.168.1.20 --port 8765 \\
 
 Streamable HTTP 仍只有一个 `/mcp/` endpoint，SDK Host/DNS-rebinding 检查只允许绑定 IP 与 `--allow-host` 列表。请求体上限 1 MiB、stateful session 上限 64；按 socket peer 做 token-bucket 限流（60 请求 burst，之后每秒恢复 1 个 token），不信任 `X-Forwarded-For`。Listener 直接使用 Uvicorn TLS，不要求另外启动 reverse proxy。
 
+## Pi 通过 HTTPS 连接
+
+在用户级 `~/.pi/agent/mcp.json` 的 `mcpServers` 下合并 `dot` 条目，保留其他服务。将示例域名换成证书 SAN 和服务端 Host 列表都允许的地址。只在受信任的客户端环境设置 `WECHAT2DOT_MCP_BEARER_TOKEN`，不要把真实密钥写进 JSON。
+
+```json
+{
+  "mcpServers": {
+    "dot": {
+      "url": "https://dot.example.org:8765/mcp/",
+      "headers": { "Authorization": "Bearer ${WECHAT2DOT_MCP_BEARER_TOKEN}" },
+      "exposure": "deferred"
+    }
+  }
+}
+```
+
+使用自签证书时，先通过可信渠道核对证书指纹，再将 `NODE_EXTRA_CA_CERTS` 指向包含该公开证书的 PEM 文件。若已有 CA 集合，请保留原有证书。这个设置影响整个 Node 进程，不只影响 `dot`。
+
+- **证书错误**（如 `DEPTH_ZERO_SELF_SIGNED_CERT`）：Pi 1.12.0 的 HTTP 连接不读取条目内的 `env`，该字段仅用于 stdio 子进程。Node 在启动时加载额外 CA。更新用户环境后，从已刷新环境的终端重新启动 Pi；仅执行 `/reload` 不会让 Node 重读证书。不要关闭 TLS 校验。
+- **HTTP 401**：已收到 HTTP 响应。检查启动 Pi 的终端是否继承了 Bearer 变量，以及服务端是否轮换过密钥。不要在终端输出密钥。
+- **只读验收**：在 Pi 的 `/mcp` 中检查 `dot` 的连接与工具列表，再调用 `get_wechat_status()`。这不提交任务，也不证明微信手机端已收到回复。
+
 ## 暴露的工具
 
 - `submit_dot_task(task_key, text)`：向现有绑定的主 Dot 提交文本；相同 key 与相同正文重试不重复发送。相同 key 搭配不同正文返回冲突。返回 `sent` 只表示 Dot 接受了发送请求，不代表任务完成。

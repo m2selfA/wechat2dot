@@ -168,6 +168,19 @@ class SecretScanTests(unittest.TestCase):
         self.assertTrue({"private_key", "archive_file", "runtime_database"}
                         <= {item["category"] for item in result["findings"]})
 
+    def test_nofollow_open_rejects_link_even_after_path_check(self):
+        target = self.repo / "actual.txt"
+        target.write_bytes(b"fixture")
+        link = self.repo / "link.txt"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            with SCAN.open_worktree_file(link):
+                self.fail("followed a symlink")
+        with SCAN.open_worktree_file(target) as stream:
+            self.assertEqual(stream.read(), b"fixture")
+        with self.assertRaises(FileNotFoundError):
+            SCAN.open_worktree_file(self.repo / "missing.txt")
+
     def test_symlink_to_external_file_is_reported_without_reading_it(self):
         external = self.repo / "external"
         external.write_text(self.private)

@@ -43,10 +43,12 @@ def _write_tls_pair(root):
 class StreamableHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_tls_endpoint_requires_bearer_and_serves_mcp_over_https(self):
         with tempfile.TemporaryDirectory() as path:
-            root = Path(path)
+            from wechat2dot.platform import private_directory
+
+            root = private_directory(Path(path) / "tls")
             cert, private_key = _write_tls_pair(root)
             context = ssl.create_default_context(cafile=str(cert))
-            store = Store(path)
+            store = Store(Path(path) / "state")
             sock = socket.socket()
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -106,7 +108,7 @@ class StreamableHTTPTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_loopback_endpoint_initializes_and_lists_only_allowlisted_tools(self):
         with tempfile.TemporaryDirectory() as path:
-            store = Store(path)
+            store = Store(Path(path) / "state")
             sock = socket.socket()
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

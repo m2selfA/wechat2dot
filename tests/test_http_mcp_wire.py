@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from pathlib import Path
 
 from wechat2dot.http_mcp import HTTPMCPAdapter
 from wechat_dot_bridge.store import Store
@@ -9,7 +10,7 @@ from wechat_dot_bridge.store import Store
 class HTTPMCPWireTests(unittest.TestCase):
     def test_sdk_server_exposes_only_owner_task_allowlist_without_events(self):
         with tempfile.TemporaryDirectory() as path:
-            store = Store(path)
+            store = Store(Path(path) / "state")
             try:
                 adapter = HTTPMCPAdapter(None, store)
                 initialized = adapter.handle({

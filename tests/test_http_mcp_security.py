@@ -87,7 +87,7 @@ class ListenerSecurityTests(unittest.TestCase):
         self.assertEqual(Config().mcp_host, "127.0.0.1")
         self.assertEqual(Config().mcp_port, 8765)
         with tempfile.TemporaryDirectory() as path:
-            root = Path(path)
+            root = Path(path) / "home"
             config = Config(mcp_enabled=True, mcp_bearer_key="A" * 43,
                             mcp_allowed_hosts=["agent.example.net"])
             config.save(root)
@@ -100,6 +100,7 @@ class ListenerSecurityTests(unittest.TestCase):
     def test_mcp_key_cli_saves_secret_once_and_status_never_prints_it(self):
         from wechat2dot.cli import main
         with tempfile.TemporaryDirectory() as path, patch.dict(os.environ, {}, clear=False):
+            path = str(Path(path) / "home")
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(main(["--home", path, "mcp-key"]), 0)
@@ -119,7 +120,9 @@ class ListenerSecurityTests(unittest.TestCase):
 
     def test_remote_config_roundtrips_valid_private_tls_pair(self):
         with tempfile.TemporaryDirectory() as path:
-            root = Path(path)
+            from wechat2dot.platform import private_directory
+
+            root = private_directory(Path(path) / "home")
             cert, key = self._write_tls_pair(root)
             config = Config(mcp_enabled=True, mcp_host="10.100.11.1", mcp_bearer_key="A" * 43,
                             mcp_tls_cert=str(cert), mcp_tls_key=str(key))
