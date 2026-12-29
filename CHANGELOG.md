@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Prioritize ready native replies over catch-up and pace replay to four send attempts per owner route (including summaries), preserving unsent parts across restarts within retention.
 - Add inbound owner-message batching: consecutive WeChat messages within a 1.2-second quiet window are durably grouped into one ordered Dot turn (up to 8 messages / 4 seconds), including attachments; command, quote, and context changes are barriers, and uncertain sends remain no-replay.
 - Add an opt-in native HTTP MCP endpoint with loopback default and direct HTTPS for authenticated non-loopback binds, exact Host allowlisting, bounded request/session/rate limits, and owner-pinned Dot task tools.
 - Convert single-line native reply headings to WeChat-compatible Markdown bold, preserve existing strong emphasis and multi-line Setext breaks; retain the existing `text_item` transport.

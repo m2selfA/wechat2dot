@@ -18,6 +18,10 @@ from .sync.probes import PROBE_SOURCE, PROBE_TTL
 from .sync.push import PushQueue, refresh_notifications, reserve_notification
 
 
+# Local pacing policy, not an assumption about the receiver's quota.
+REPLAY_SENDS_PER_ROUTE = 4
+
+
 class Outgoing:
     def __init__(
         self, store, dot, binding, window=86400, retention=7 * 86400, client=None, *,
@@ -40,11 +44,11 @@ class Outgoing:
         if s.get("closed_context") != token:
             s.put("closed_context", token)
             s.put("closed_route", context["context_id"] if context else None)
-        if after_send and self.backlog_policy == "archive":
+        if after_send:
             current = self.route()
             if current and current["context_token"] != context["context_token"]:
                 # The poller renewed the route during send. Classify queued rows
-                # at recovery so replies from the new window are not archived.
+                # at recovery so new replies aren't archived or paced as backlog.
                 return
         s.db.execute("UPDATE native_out SET state='waiting_context' WHERE state='queued'")
 
@@ -111,6 +115,13 @@ class Outgoing:
                             AND stamp<?""",
                 (now - self.retention,),
             )
+            # Remember the old queue even when timestamps tie with the new
+            # inbound message. No payloads or context tokens are duplicated.
+            if self.backlog_policy == "replay":
+                s.db.execute(
+                    """INSERT OR IGNORE INTO native_replay(out_id) SELECT id FROM native_out
+                       WHERE state='waiting_context' AND priority=1"""
+                )
             s.db.execute(
                 "UPDATE native_out SET state='queued',retry=0 WHERE state='waiting_context'"
             )
@@ -132,6 +143,31 @@ class Outgoing:
                 s.event("catchup_summary")
         return True
 
+    def replay_used(self, ctx):
+        route, used = self.s.get("replay_budget", [None, 0])
+        return used if route == ctx["context_id"] else 0
+
+    def next_row(self, ctx, paused):
+        # Use the same local time basis as PushQueue.is_push, but a released
+        # push is still backlog even when exempt from the daily push budget.
+        return self.s.db.execute(
+            """WITH candidates AS (
+                SELECT o.id,o.priority,o.stamp,o.source,o.part, (? AND (
+                    (o.priority=-1 AND o.source GLOB 'catchup:*') OR
+                    (o.priority=1 AND (o.stamp-coalesce(l.clock_offset,0)<?
+                        OR o.id IN (SELECT out_id FROM native_replay)))
+                )) AS replay
+                FROM native_out o LEFT JOIN native_latency l ON l.source=o.source
+                WHERE o.state='queued' AND (o.priority<1 OR ?=0) AND (o.priority>=0 OR ?=0)
+                AND NOT EXISTS (SELECT 1 FROM native_out prev WHERE prev.source=o.source
+                    AND prev.part<o.part AND prev.state IN ('queued','sending','waiting_context'))
+            ) SELECT * FROM candidates WHERE replay=0 OR ?
+              ORDER BY replay,priority,stamp,source,part LIMIT 1""",
+            (self.backlog_policy == "replay", ctx["created_at"],
+             paused or bool(self.s.get("protocol_stop")), paused,
+             self.replay_used(ctx) < REPLAY_SENDS_PER_ROUTE),
+        ).fetchone()
+
     async def tick(self):
         s, now = self.s, self.s.clock()
         binding = s.get_binding()
@@ -145,16 +181,21 @@ class Outgoing:
             ):
                 return False
             self.push.refresh(ctx)
+            if self.backlog_policy == "replay":
+                # A paced queue may span several routes without closing again.
+                s.db.execute(
+                    """UPDATE native_out SET state='expired',body='null',retry=0
+                       WHERE state='queued' AND stamp<? AND (priority=1 OR
+                           (priority=-1 AND source GLOB 'catchup:*'))""",
+                    (now - self.retention,),
+                )
             paused = bool(s.get("paused"))
-            row = s.db.execute(
-                """SELECT o.* FROM native_out o WHERE o.state='queued'
-                AND (o.priority<1 OR ?=0) AND (o.priority>=0 OR ?=0)
-                AND NOT EXISTS (SELECT 1 FROM native_out prev WHERE prev.source=o.source
-                    AND prev.part<o.part AND prev.state IN ('queued','sending','waiting_context'))
-                ORDER BY o.priority,o.stamp,o.source,o.part LIMIT 1""",
-                (paused or bool(s.get("protocol_stop")), paused),
-            ).fetchone()
-            if not row or row["retry"] > now:
+            candidate = self.next_row(ctx, paused)
+            if not candidate:
+                return False
+            # PushQueue rechecks the exact native_out row before network I/O.
+            row = s.db.execute("SELECT * FROM native_out WHERE id=?", (candidate["id"],)).fetchone()
+            if row["retry"] > now:
                 return False
             if (
                 row["priority"] == 1
@@ -278,6 +319,11 @@ class Outgoing:
             fresh = s.db.execute("SELECT * FROM native_out WHERE id=?", (row["id"],)).fetchone()
             if not fresh or fresh["state"] != "queued" or fresh["retry"] > claim_at:
                 return False
+            if candidate["replay"]:
+                # A new answer can become ready during an attachment download.
+                head = self.next_row(current, bool(paused))
+                if not head or head["id"] != row["id"]:
+                    return True
             if fresh["body"] != row["body"]:
                 return True
             # A notification can reserve the last allowance while a file is downloading.
@@ -291,6 +337,10 @@ class Outgoing:
             ).rowcount
             if not changed:
                 return False
+            # Reserve atomically with the claim. A crash or ambiguous network
+            # result must not grant another send in the same owner window.
+            if candidate["replay"]:
+                s.put("replay_budget", [ctx["context_id"], self.replay_used(ctx) + 1])
             if push:
                 self.push.reserve(group, s.clock())
             s.db.execute(

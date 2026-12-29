@@ -938,6 +938,125 @@ asyncio.run(Outgoing(s, None, None, client=Interrupted()).tick())
         self.assertEqual(self.s.status()["outbox"], {"accepted": 2, "uncertain": 1})
         self.assertEqual(self.s.status()["pending_review"][0]["part"], 2)
 
+    async def test_replay_leaves_room_for_late_reply_across_restart(self):
+        self.now += 86401
+        for part in range(9):
+            self.s.enqueue("backlog", part, self.now, "text", f"old-{part}")
+        self.assertFalse(await self.out.tick())
+        self.now += 5
+        self.inbound("question", "fresh", "context2")
+
+        # A synthetic receiver with ten slots, not a platform contract.
+        def limited(binding, reply):
+            self.wx.calls.append(reply)
+            if len(self.wx.calls) > 10:
+                return {"ret": -2}
+            return {"message_id": f"receipt-{len(self.wx.calls)}"}
+
+        with patch.object(self.wx, "send", side_effect=limited):
+            for _ in range(2):
+                self.assertTrue(await self.out.tick())
+            self.s.close()
+            self.open()
+            self.s.recover()
+            for _ in range(12):
+                if not await self.out.tick():
+                    break
+            self.now += 70
+            self.add("answer", "current answer")
+            await self.stable()
+            self.assertTrue(await self.out.tick())
+            self.assertEqual(self.s.status()["outbox"]["accepted"], 5)
+            self.assertEqual([r["text"] for r in self.wx.calls[1:]],
+                             ["old-0", "old-1", "old-2", "current answer"])
+            self.assertFalse(await self.out.tick())
+
+        self.inbound("continue", "next", "context3")
+        for _ in range(4):
+            self.assertTrue(await self.out.tick())
+        self.assertFalse(await self.out.tick())
+        self.assertEqual([r["text"] for r in self.wx.calls[-4:]],
+                         ["old-3", "old-4", "old-5", "old-6"])
+
+    async def test_current_answer_before_replay_summary_and_uncertain_not_retried(self):
+        self.now += 86401
+        self.s.enqueue("old-album", 0, self.now, "text", "old first")
+        self.s.enqueue("old-album", 1, self.now, "text", "old second")
+        self.assertFalse(await self.out.tick())
+        self.now += 5
+        self.inbound("question", "fresh", "context2")
+        self.s.enqueue("answer", 0, self.now, "text", "current")
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["text"], "current")
+        self.assertTrue(await self.out.tick())
+        self.assertIn("1 条", self.wx.calls[-1]["text"])
+        self.wx.result = BridgeError("network_timeout")
+        self.assertTrue(await self.out.tick())
+        self.s.close()
+        self.open()
+        self.s.recover()
+        self.now += 1
+        self.inbound("continue", "next", "context3")
+        self.wx.result = {"message_id": "final"}
+        self.assertTrue(await self.out.tick())
+        self.assertFalse(await self.out.tick())
+        self.assertEqual([r["text"] for r in self.wx.calls[2:]], ["old first", "old second"])
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 3, "uncertain": 1})
+
+    async def test_deferred_replay_retention_without_another_closed_window(self):
+        self.out.retention = 60
+        self.now += 86401
+        for part in range(5):
+            self.s.enqueue("album", part, self.now, "text", f"part-{part}")
+        self.assertFalse(await self.out.tick())
+        self.now += 5
+        self.inbound("first", "one", "context2")
+        for _ in range(4):
+            self.assertTrue(await self.out.tick())
+        self.assertFalse(await self.out.tick())
+        self.now += 61
+        self.inbound("second", "two", "context3")
+        self.assertFalse(await self.out.tick())
+        self.assertEqual(self.s.status()["outbox"], {"accepted": 4, "expired": 2})
+        self.assertEqual(len(self.wx.calls), 4)
+
+    async def test_replay_rechecks_priority_after_attachment_download(self):
+        self.now += 86401
+        self.s.enqueue("old", 0, self.now, "file", {"file_id": "doc", "name": "doc.txt"})
+        self.assertFalse(await self.out.tick())
+        self.now += 5
+        self.inbound("question", "new", "context2")
+        self.assertTrue(await self.out.tick())  # catch-up summary
+
+        async def download(room, fid, account):
+            self.s.enqueue("new-answer", 0, self.now, "text", "current")
+            return b"fixture", "doc.txt", "text/plain"
+
+        self.room.download_file = download
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(len(self.wx.calls), 1)
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["text"], "current")
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["attachment"]["name"], "doc.txt")
+        self.assertFalse(await self.out.tick())
+
+    async def test_replay_rejection_during_owner_refresh_spares_new_answer(self):
+        self.now += 3700
+        self.s.enqueue("old", 0, self.now, "text", "old")
+        self.now += 4
+
+        def renew(binding, reply):
+            self.inbound("question", "renew", "context2")
+            self.s.enqueue("fresh", 0, self.now, "text", "current")
+            return {"ret": -2}
+
+        with patch.object(self.wx, "send", side_effect=renew):
+            self.assertTrue(await self.out.tick())
+        self.assertTrue(await self.out.tick())
+        self.assertEqual(self.wx.calls[-1]["text"], "current")
+        self.assertEqual(self.wx.calls[-1]["context_token"], "context2")
+
     async def test_closed_window_summary_and_expiry(self):
         self.now += 86401
         self.add("backlog", "hello")

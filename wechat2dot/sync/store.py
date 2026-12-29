@@ -74,6 +74,8 @@ class NativeStore(Store):
                 attempts INTEGER NOT NULL DEFAULT 0, retry REAL NOT NULL DEFAULT 0, priority INTEGER DEFAULT 1);
             CREATE INDEX IF NOT EXISTS native_dispatch ON native_out(state,priority,stamp,source,part);
             CREATE INDEX IF NOT EXISTS native_archived_source ON native_out(source) WHERE state='archived';
+            CREATE TABLE IF NOT EXISTS native_replay(
+                out_id TEXT PRIMARY KEY REFERENCES native_out(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS native_out_files(
                 source TEXT PRIMARY KEY REFERENCES native_seen(id) ON DELETE CASCADE,
                 file_keys TEXT NOT NULL);
